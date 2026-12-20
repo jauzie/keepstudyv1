@@ -4786,18 +4786,18 @@ Views.tryoutList = {
   async render(el, ctx) {
     if (!ctx.refresh) el.innerHTML = skeleton(1);
     await db.rpc('finalize_expired').catch(() => {});
-    const all = await ST.tryoutsAll();
-    const mine = myProgram();
+    const mine = myProgram(), skdOnly = mine === 'CPNS' && !isAdmin();
+    const all = (await ST.tryoutsAll()).filter((t) => !skdOnly || progOf(t) === 'CPNS');
     // Program aktif tampil lebih dahulu
     all.sort((a, b) => (progOf(a) === mine ? 0 : 1) - (progOf(b) === mine ? 0 : 1));
     const draw = () => {
-      const f = S.toFilter || 'ALL';
+      const f = skdOnly ? 'CPNS' : S.toFilter || 'ALL';
       const tos = all.filter((t) => f === 'ALL' || progOf(t) === f);
       const note = f === 'CPNS' ? 'Simulasi SKD CPNS ala CAT BKN: TWK, TIU, dan TKP dalam satu sesi. TWK dan TIU bernilai 5 per jawaban benar, setiap pilihan TKP bernilai 1–5, lalu hasilnya dicek terhadap passing grade.'
         : f === 'UTBK' ? 'Simulasi UTBK-SNBT berbasis waktu dengan tujuh subtes dan pembahasan setiap soal.'
         : 'Try Out UTBK-SNBT ditandai hijau, Try Out SKD CPNS ditandai biru nila. Gunakan filter untuk menampilkan salah satunya.';
       el.innerHTML = `${upsellBanner()}
-      <div class="to-toolbar">${progFilterBar(all, f)}<p class="small muted to-note">${note} Jawaban tersimpan otomatis dan waktu divalidasi server.</p></div>
+      <div class="to-toolbar">${skdOnly ? '' : progFilterBar(all, f)}<p class="small muted to-note">${note} Jawaban tersimpan otomatis dan waktu divalidasi server.</p></div>
       ${tos.length ? `<div class="grid cols-3 to-grid">${tos.map((t) => toCard(t)).join('')}</div>`
         : `<div class="card">${emptyState('layers', f === 'ALL' ? 'Belum ada Try Out' : `Belum ada Try Out ${PROGRAMS[f].label}`, f === 'ALL' ? 'Paket Try Out yang dipublikasikan admin akan muncul di sini secara otomatis.' : 'Paket baru akan muncul di sini begitu dipublikasikan. Sementara itu, lihat Try Out program lain.', f === 'ALL' ? '' : `<button class="btn btn-outline" data-f="ALL">${icon('layers')}Tampilkan semua Try Out</button>`)}</div>`}`;
       $$('[data-f]', el).forEach((b) => (b.onclick = () => { S.toFilter = b.dataset.f; draw(); }));
@@ -5106,12 +5106,13 @@ Views.history = {
   async render(el, ctx) {
     if (!ctx.refresh) el.innerHTML = skeleton(1);
     await db.rpc('finalize_expired').catch(() => {});
-    const [atts, tos] = await Promise.all([ST.attemptsAll(), ST.tryoutsAll()]);
+    const skdOnly = myProgram() === 'CPNS' && !isAdmin();
+    const [atts, tos] = await Promise.all([ST.attemptsAll().then((l) => l.filter((a) => !skdOnly || progOf(a) === 'CPNS')), ST.tryoutsAll()]);
     const title = (id) => tos.find((t) => t.id === id)?.title || 'Try Out';
     const draw = () => {
-      const f = S.histFilter || 'ALL';
+      const f = skdOnly ? 'CPNS' : S.histFilter || 'ALL';
       const list = atts.filter((a) => f === 'ALL' || progOf(a) === f);
-      el.innerHTML = `<div class="to-toolbar">${progFilterBar(atts, f, 'hf')}</div><div class="card">${list.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Try Out</th><th>Percobaan</th><th class="hide-sm">Mulai</th><th>Status</th><th class="num">B / S / K</th><th class="num">Skor</th><th class="num">%</th><th></th></tr></thead><tbody>
+      el.innerHTML = `${skdOnly ? '' : `<div class="to-toolbar">${progFilterBar(atts, f, 'hf')}</div>`}<div class="card">${list.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Try Out</th><th>Percobaan</th><th class="hide-sm">Mulai</th><th>Status</th><th class="num">B / S / K</th><th class="num">Skor</th><th class="num">%</th><th></th></tr></thead><tbody>
       ${list.map((a) => `<tr><td><div class="hist-title">${progTag(progOf(a))}<b>${esc(title(a.tryout_id))}</b></div></td><td>#${a.attempt_no}</td><td class="hide-sm small muted">${fmt.dt(a.started_at)}</td>
         <td>${a.status === 'SUBMITTED' ? `<span class="badge">${a.auto_submitted ? 'Selesai (waktu habis)' : 'Selesai'}</span>${a.passed === true ? ' <span class="badge" title="Memenuhi passing grade">PG ✓</span>' : a.passed === false ? ' <span class="badge red" title="Belum memenuhi passing grade">PG ✗</span>' : ''}` : '<span class="badge amber">Berlangsung</span>'}</td>
         <td class="num">${a.status === 'SUBMITTED' ? `${a.correct_count} / ${a.wrong_count} / ${a.blank_count}` : '–'}</td><td class="num"><b>${a.status === 'SUBMITTED' ? fmt.num(a.score, 1) : '–'}</b>${a.status === 'SUBMITTED' && progOf(a) === 'CPNS' ? `<span class="tiny muted">/${fmt.num(a.max_score)}</span>` : ''}</td><td class="num">${a.status === 'SUBMITTED' ? fmt.pct(a.percent) : '–'}</td>
