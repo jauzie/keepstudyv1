@@ -3659,6 +3659,8 @@ const StudentActions = {
   },
 };
 const waLink = (n) => { const d = String(n || '').replace(/\D/g, '').replace(/^0/, '62'); return d ? `https://wa.me/${d}` : '#'; };
+/* Nama peserta lain di papan peringkat: nama depan + inisial (sama dengan yang dikirim server) */
+const maskName = (n) => { const w = String(n || '').trim().split(/\s+/); return w.length > 1 ? `${w[0]} ${w[1][0].toUpperCase()}.` : (w[0] || 'Peserta'); };
 const personCell = (p, sub = p.email) => `<div class="person"><div class="avatar">${esc(initials(p.full_name))}</div><div style="min-width:0"><b>${esc(p.full_name || '(tanpa nama)')}</b><span>${esc(sub)}</span></div></div>`;
 
 /* ============================ ADMIN: DASHBOARD ============================ */
@@ -5563,7 +5565,7 @@ const Rivals = (() => {
     const scale = t.scoring === 'POINTS' ? Number(t.max_points) || 550 : Number(t.score_scale) || 1000;
     return chosen.map((p) => {
       const pct = clamp(p.ability + shift + gauss(r) * 0.06, 0.06, 0.97) * 100;
-      return { rival: true, full_name: p.name, school: p.city, percent: Math.round(pct * 10) / 10, score: Math.round((pct / 100) * scale * 10) / 10 };
+      return { rival: true, key: p.name, full_name: maskName(p.name), school: p.city, percent: Math.round(pct * 10) / 10, score: Math.round((pct / 100) * scale * 10) / 10 };
     });
   }
 
@@ -5579,9 +5581,9 @@ const Rivals = (() => {
   function overall(tos, realRows = []) {
     const agg = new Map();
     if (enabled()) (tos || []).filter((t) => t.question_count).forEach((t) => forTryout(t).forEach((x) => {
-      const g = agg.get(x.full_name) || { sum: 0, n: 0, city: x.school }; g.sum += x.percent; g.n++; agg.set(x.full_name, g);
+      const k = x.key || x.full_name, g = agg.get(k) || { sum: 0, n: 0, city: x.school, name: x.full_name }; g.sum += x.percent; g.n++; agg.set(k, g);
     }));
-    const rivals = [...agg].map(([name, g]) => ({ rival: true, full_name: name, school: g.city, percent: Math.round((g.sum / g.n) * 100) / 100 }));
+    const rivals = [...agg].map(([, g]) => ({ rival: true, full_name: g.name, school: g.city, percent: Math.round((g.sum / g.n) * 100) / 100 }));
     const all = [...realRows.map((x) => ({ ...x, rival: false, percent: Number(x.percent) })), ...rivals].sort((a, b) => b.percent - a.percent || (a.rival - b.rival));
     let rank = 0, prev = null;
     all.forEach((x, i) => { if (x.percent !== prev) rank = i + 1; x.mrank = rank; prev = x.percent; });
@@ -5733,9 +5735,10 @@ Views.adminCoins = {
     };
     $('#newCp', el).onclick = () => modal({
       title: 'Buat kode kupon', sub: 'Siswa memasukkan kode ini saat memesan paket', headIcon: `<div class="confirm-ico amber">${icon('tag')}</div>`,
-      body: `<form id="cpF" novalidate><div class="grid-2">${F.text('code', 'Kode kupon', '', { ph: 'Contoh: INFOTO', attrs: 'maxlength="20" style="text-transform:uppercase"', hint: '3–20 huruf/angka, tanpa spasi' })}${F.text('amount', 'Potongan (Rp)', 500, { type: 'number', attrs: 'min="1" step="500"' })}</div>
+      body: `<form id="cpF" novalidate><div class="grid-2">${F.text('code', 'Kode kupon', '', { ph: 'Contoh: INFOTO', attrs: 'maxlength="20" style="text-transform:uppercase"', hint: '3–20 huruf/angka. <a href="#" id="cpRand" class="bold">Buat kode acak</a> agar sulit ditebak.' })}${F.text('amount', 'Potongan (Rp)', 500, { type: 'number', attrs: 'min="1" step="500"' })}</div>
         <div class="grid-2">${F.text('max_uses', 'Kuota pemakaian', 0, { type: 'number', attrs: 'min="0"', hint: '0 = tanpa batas' })}${F.text('expires_at', 'Berlaku sampai (opsional)', '', { type: 'date' })}</div>
         ${F.text('note', 'Catatan (opsional)', '', { ph: 'Mis. Media partner @infotryoutgratis', attrs: 'maxlength="200"' })}</form>`,
+      onOpen: (api) => { const root = api.root || api, r = root.querySelector('#cpRand'); if (r) r.onclick = (e) => { e.preventDefault(); const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; root.querySelector('[name=code]').value = 'KS' + Array.from(crypto.getRandomValues(new Uint32Array(8)), (x) => c[x % c.length]).join(''); }; },
       actions: [{ label: 'Batal' }, { label: 'Buat kupon', cls: 'btn-primary', onClick: async ({ root }) => {
         const f = $('#cpF', root); f.querySelector('[name=code]').value = f.querySelector('[name=code]').value.toUpperCase().replace(/\s+/g, '');
         const d = validate(f, { code: (v) => (/^[A-Z0-9_-]{3,20}$/.test(v) ? '' : '3–20 huruf kapital, angka, - atau _'), amount: V.int('Potongan', 1, 1e7), max_uses: V.int('Kuota', 0, 1e6) }); if (!d) return false;
