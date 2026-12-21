@@ -692,6 +692,8 @@ alter table public.app_settings add column if not exists coin_skd_high_score num
 alter table public.app_settings add column if not exists coin_skd_high int not null default 2 check (coin_skd_high >= 0);
 alter table public.app_settings add column if not exists referral_discount int not null default 2000 check (referral_discount >= 0);
 alter table public.app_settings add column if not exists referral_reward int not null default 5 check (referral_reward >= 0);
+-- Koin referral cair saat teman menyelesaikan 1 TO lengkap (semua soal terjawab) dengan nilai DI ATAS angka ini
+alter table public.app_settings add column if not exists referral_min_score numeric not null default 400 check (referral_min_score >= 0);
 insert into public.app_settings (id) values (1) on conflict (id) do nothing;
 
 -- ---------------------------------------------------------------------
@@ -1431,6 +1433,7 @@ create or replace function public.get_attempt(p_attempt uuid)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare a public.attempts; t public.tryouts; v_q jsonb;
 begin
+  if not public.is_admin() and not public.is_active() then raise exception 'Akun belum aktif atau sedang ditangguhkan'; end if;
   select * into a from public.attempts where id = p_attempt;
   if not found or (a.user_id <> auth.uid() and not public.is_admin()) then
     raise exception 'Pengerjaan tidak ditemukan';
@@ -1464,6 +1467,7 @@ create or replace function public.save_answers(p_attempt uuid, p_answers jsonb, 
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare a public.attempts; v_ans jsonb; v_flags jsonb;
 begin
+  if not public.is_admin() and not public.is_active() then raise exception 'Akun belum aktif atau sedang ditangguhkan'; end if;
   select * into a from public.attempts where id = p_attempt for update;
   if not found or a.user_id <> auth.uid() then raise exception 'Pengerjaan tidak ditemukan'; end if;
   if a.status <> 'IN_PROGRESS' then
@@ -1492,6 +1496,7 @@ create or replace function public.submit_attempt(p_attempt uuid, p_answers jsonb
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare a public.attempts;
 begin
+  if not public.is_admin() and not public.is_active() then raise exception 'Akun belum aktif atau sedang ditangguhkan'; end if;
   select * into a from public.attempts where id = p_attempt;
   if not found or a.user_id <> auth.uid() then raise exception 'Pengerjaan tidak ditemukan'; end if;
   if a.status = 'IN_PROGRESS' and p_answers is not null and now() <= a.deadline_at + interval '30 seconds' then
@@ -1507,6 +1512,7 @@ create or replace function public.attempt_review(p_attempt uuid)
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare a public.attempts; t public.tryouts; v_q jsonb;
 begin
+  if not public.is_admin() and not public.is_active() then raise exception 'Akun belum aktif atau sedang ditangguhkan'; end if;
   select * into a from public.attempts where id = p_attempt;
   if not found or (a.user_id <> auth.uid() and not public.is_admin()) then
     raise exception 'Pengerjaan tidak ditemukan';
@@ -1601,6 +1607,13 @@ $$;
 -- 9j. Peringkat (per Try Out atau keseluruhan per program). Nilai sama diurutkan TKP → TIU → TWK (ketentuan SKD).
 drop function if exists public.leaderboard(uuid);
 drop function if exists public.leaderboard(uuid, text);
+create or replace function public._mask_name(n text) returns text
+language sql immutable set search_path = public as $$
+  select case when position(' ' in trim(coalesce(n, ''))) > 0
+    then split_part(trim(n), ' ', 1) || ' ' || upper(left(split_part(trim(n), ' ', 2), 1)) || '.'
+    else coalesce(nullif(trim(n), ''), 'Peserta') end;
+$$;
+
 create or replace function public.leaderboard(p_tryout uuid default null, p_program text default null)
 returns table (rank bigint, user_id uuid, full_name text, school text, score numeric, percent numeric, attempts int, is_me boolean, passed boolean)
 language plpgsql stable security definer set search_path = public as $$
@@ -1618,7 +1631,9 @@ begin
         where a.tryout_id = p_tryout and a.status = 'SUBMITTED' and p.role = 'student'
         order by a.user_id, a.score desc, tkp desc, tiu desc, twk desc
       )
-      select rank() over (order by b.score desc, b.tkp desc, b.tiu desc, b.twk desc), b.user_id, p.full_name, p.school,
+      select rank() over (order by b.score desc, b.tkp desc, b.tiu desc, b.twk desc), b.user_id,
+             case when b.user_id = auth.uid() or public.is_admin() then p.full_name else public._mask_name(p.full_name) end,
+             case when b.user_id = auth.uid() or public.is_admin() then p.school else '' end,
              b.score, b.percent, b.n, b.user_id = auth.uid(), b.passed
       from best b join public.profiles p on p.id = b.user_id
       order by 1, p.full_name;
@@ -1632,7 +1647,9 @@ begin
       ), agg as (
         select b.user_id, round(avg(b.percent), 2) as percent, count(*)::int as n from best b group by b.user_id
       )
-      select rank() over (order by g.percent desc), g.user_id, p.full_name, p.school, g.percent, g.percent, g.n, g.user_id = auth.uid(), null::boolean
+      select rank() over (order by g.percent desc), g.user_id,
+             case when g.user_id = auth.uid() or public.is_admin() then p.full_name else public._mask_name(p.full_name) end,
+             case when g.user_id = auth.uid() or public.is_admin() then p.school else '' end, g.percent, g.percent, g.n, g.user_id = auth.uid(), null::boolean
       from agg g join public.profiles p on p.id = g.user_id
       order by 1, p.full_name;
   end if;
@@ -1766,15 +1783,7 @@ begin
                              else greatest(coalesce(premium_until, now()), now()) + interval '6 months' end
       where id = r.user_id;
     end if;
-    -- Hadiah referral: pengajak dapat koin saat pembelian PERTAMA teman disetujui (sekali per teman)
-    select * into st from public.app_settings where id = 1;
-    select referred_by, full_name into v_ref, v_name from public.profiles where id = r.user_id;
-    if v_ref is not null and coalesce(st.coins_enabled, false) and st.referral_reward > 0
-       and not exists (select 1 from public.access_requests x where x.user_id = r.user_id and x.status = 'APPROVED' and x.id <> r.id) then
-      insert into public.coin_ledger (user_id, delta, reason, ref_id, note)
-      values (v_ref, st.referral_reward, 'REFERRAL', r.user_id, 'Teman ' || split_part(coalesce(v_name, ''), ' ', 1) || ' melakukan pembelian pertama')
-      on conflict (user_id, reason, ref_id) where reason in ('TO_DONE','SKD_BONUS','REFERRAL') do nothing;
-    end if;
+    -- Hadiah referral TIDAK lagi cair saat pembelian: lihat award_attempt_coins (TO lengkap + nilai di atas batas)
   end if;
   update public.access_requests
      set status = case when p_approve then 'APPROVED' else 'REJECTED' end, admin_note = coalesce(p_note, ''), decided_at = now()
@@ -1838,12 +1847,12 @@ begin
   end if;
   if v_code is not null then
     select * into c from public.coupons where code = v_code;
-    if not found or not c.is_active then v_msg := 'Kode kupon tidak ditemukan atau sudah tidak aktif';
-    elsif c.expires_at is not null and c.expires_at < now() then v_msg := 'Kode kupon sudah kedaluwarsa';
+    if not found or not c.is_active then v_msg := 'Kode kupon tidak berlaku';
+    elsif c.expires_at is not null and c.expires_at < now() then v_msg := 'Kode kupon tidak berlaku';
     elsif exists (select 1 from public.access_requests where user_id = p_user and coupon_code = v_code and status in ('PENDING','APPROVED')) then
       v_msg := 'Anda sudah pernah memakai kode kupon ini';
     elsif c.max_uses > 0 and (select count(*) from public.access_requests where coupon_code = v_code and status in ('PENDING','APPROVED')) >= c.max_uses then
-      v_msg := 'Kuota kode kupon ini sudah habis';
+      v_msg := 'Kode kupon tidak berlaku';
     else
       v_cp := least(c.amount, v_base - v_ref);
     end if;
@@ -1864,7 +1873,7 @@ end $$;
 -- Hadiah otomatis setelah Try Out selesai: +koin TO selesai, +bonus nilai SKD (sekali per TO)
 create or replace function public.award_attempt_coins() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare st public.app_settings; t public.tryouts; v_tot int; v_ans int; v_bonus int := 0;
+declare st public.app_settings; t public.tryouts; v_tot int; v_ans int; v_bonus int := 0; v_ref uuid; v_name text;
 begin
   if not (old.status = 'IN_PROGRESS' and new.status = 'SUBMITTED') then return new; end if;
   select * into st from public.app_settings where id = 1;
@@ -1875,6 +1884,11 @@ begin
   v_tot := v_ans + coalesce(new.blank_count, 0);
   if v_tot = 0 or v_ans * 100 < st.coin_min_answered_pct * v_tot then return new; end if;
   select * into t from public.tryouts where id = new.tryout_id;
+  -- Dikerjakan terlalu cepat (kurang dari 1/4 durasi, maksimal 5 menit) dianggap tidak wajar: tanpa koin
+  if coalesce(new.submitted_at, now()) - new.started_at
+     < least(interval '5 minutes', make_interval(secs => greatest(60, coalesce(t.duration_minutes, 20) * 15))) then
+    return new;
+  end if;
   if st.coin_reward_done > 0 then
     insert into public.coin_ledger (user_id, delta, reason, ref_id, note)
     values (new.user_id, st.coin_reward_done, 'TO_DONE', new.tryout_id, left('Selesai ' || coalesce(t.title, 'Try Out'), 200))
@@ -1889,11 +1903,39 @@ begin
       on conflict (user_id, reason, ref_id) where reason in ('TO_DONE','SKD_BONUS','REFERRAL') do nothing;
     end if;
   end if;
+  -- Hadiah referral: pengajak dapat koin saat teman menyelesaikan 1 TO LENGKAP (semua soal terjawab)
+  -- dengan nilai DI ATAS referral_min_score. Sekali per teman; pengerjaan terlalu cepat sudah tersaring di atas.
+  if st.referral_reward > 0 and coalesce(new.blank_count, 1) = 0 and coalesce(new.score, 0) > st.referral_min_score then
+    select p.referred_by, p.full_name into v_ref, v_name from public.profiles p where p.id = new.user_id;
+    if v_ref is not null and exists (select 1 from public.profiles x where x.id = v_ref and x.status = 'ACTIVE') then
+      insert into public.coin_ledger (user_id, delta, reason, ref_id, note)
+      values (v_ref, st.referral_reward, 'REFERRAL', new.user_id,
+              left('Teman ' || split_part(coalesce(v_name, ''), ' ', 1) || ' menyelesaikan TO lengkap dengan nilai ' || round(new.score), 200))
+      on conflict (user_id, reason, ref_id) where reason in ('TO_DONE','SKD_BONUS','REFERRAL') do nothing;
+    end if;
+  end if;
   return new;
 end $$;
 drop trigger if exists attempts_award_coins on public.attempts;
 create trigger attempts_award_coins after update of status on public.attempts
   for each row execute function public.award_attempt_coins();
+
+-- Susulan sekali jalan (aman diulang): teman yang SUDAH punya TO lengkap bernilai di atas batas
+-- sebelum aturan ini dipasang tetap memberi koin ke pengajaknya (bila program koin aktif).
+insert into public.coin_ledger (user_id, delta, reason, ref_id, note)
+select p.referred_by, st.referral_reward, 'REFERRAL', p.id,
+       left('Teman ' || split_part(coalesce(p.full_name, ''), ' ', 1) || ' menyelesaikan TO lengkap dengan nilai ' || round(max(a.score)), 200)
+from public.profiles p
+join public.profiles ref on ref.id = p.referred_by and ref.status = 'ACTIVE'
+join public.attempts a on a.user_id = p.id and a.status = 'SUBMITTED' and a.blank_count = 0
+join public.tryouts t on t.id = a.tryout_id
+cross join public.app_settings st
+where st.id = 1 and coalesce(st.coins_enabled, false) and st.referral_reward > 0 and p.role <> 'admin'
+  and a.score > st.referral_min_score
+  and coalesce(a.correct_count, 0) + coalesce(a.wrong_count, 0) > 0
+  and a.submitted_at - a.started_at >= least(interval '5 minutes', make_interval(secs => greatest(60, coalesce(t.duration_minutes, 20) * 15)))
+group by p.id, p.referred_by, p.full_name, st.referral_reward
+on conflict (user_id, reason, ref_id) where reason in ('TO_DONE','SKD_BONUS','REFERRAL') do nothing;
 
 -- Tukar koin untuk membuka Try Out premium yang belum dimiliki (langsung terbuka)
 create or replace function public.buy_tryout_with_coins(p_tryout uuid)
@@ -1923,7 +1965,7 @@ returns jsonb language plpgsql stable security definer set search_path = public 
 declare p public.profiles;
 begin
   select * into p from public.profiles where id = auth.uid();
-  if not found then raise exception 'Akses ditolak'; end if;
+  if not found or not public.is_active() then raise exception 'Akses ditolak'; end if;
   return jsonb_build_object(
     'balance', public._coin_balance(p.id),
     'referral_code', p.referral_code,
@@ -2009,9 +2051,26 @@ end $$;
 insert into storage.buckets (id, name, public) values ('keepstudy', 'keepstudy', false)
 on conflict (id) do nothing;
 
+-- Siswa hanya bisa membaca file yang memang boleh ia lihat:
+--   * PDF/video materi yang terbit (materi premium hanya untuk akun premium)
+--   * gambar soal dari Try Out yang sedang / pernah ia kerjakan
+create or replace function public.can_read_storage_object(p_name text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select public.is_admin() or (public.is_active() and (
+    exists (select 1 from public.materials m
+             where ('storage:' || p_name) in (m.file_url, m.video_url) and m.is_published
+               and (not m.is_premium or public.is_premium()))
+    or exists (select 1 from public.attempts a
+                 join public.questions q on q.id = any(a.question_ids)
+                where a.user_id = auth.uid() and q.image_url = 'storage:' || p_name)
+  ));
+$$;
+revoke execute on function public.can_read_storage_object(text) from public, anon;
+grant execute on function public.can_read_storage_object(text) to authenticated;
+
 drop policy if exists "keepstudy read" on storage.objects;
 create policy "keepstudy read" on storage.objects for select to authenticated
-  using (bucket_id = 'keepstudy' and public.is_active());
+  using (bucket_id = 'keepstudy' and public.can_read_storage_object(name));
 drop policy if exists "keepstudy insert" on storage.objects;
 create policy "keepstudy insert" on storage.objects for insert to authenticated
   with check (bucket_id = 'keepstudy' and public.is_admin());
@@ -2898,7 +2957,7 @@ const S = {
   recovery: false, rt: false, channel: null, pendingCount: 0,
   view: null, viewEl: null, ctx: null, leave: [],
 };
-const DEFAULT_SETTINGS = { announcement: '', registration_open: true, comp_very_high: 5, comp_high: 10, comp_medium: 20, mastery_good: 70, mastery_weak: 50, admin_whatsapp: '081211950359', rivals_enabled: true, price_tryout: 5000, price_6m: 19999, price_lifetime: 49000, price_tryout_normal: 10000, price_6m_normal: 49999, price_lifetime_normal: 149000, coins_enabled: true, coin_price_tryout: 10, coin_reward_done: 1, coin_min_answered_pct: 50, coin_skd_mid_score: 400, coin_skd_mid: 1, coin_skd_high_score: 440, coin_skd_high: 2, referral_discount: 2000, referral_reward: 5 };
+const DEFAULT_SETTINGS = { announcement: '', registration_open: true, comp_very_high: 5, comp_high: 10, comp_medium: 20, mastery_good: 70, mastery_weak: 50, admin_whatsapp: '081211950359', rivals_enabled: true, price_tryout: 5000, price_6m: 19999, price_lifetime: 49000, price_tryout_normal: 10000, price_6m_normal: 49999, price_lifetime_normal: 149000, coins_enabled: true, coin_price_tryout: 10, coin_reward_done: 1, coin_min_answered_pct: 50, coin_skd_mid_score: 400, coin_skd_mid: 1, coin_skd_high_score: 440, coin_skd_high: 2, referral_discount: 2000, referral_reward: 5, referral_min_score: 400 };
 
 function getConfig() {
   let url = KEEPSTUDY_CONFIG.SUPABASE_URL, key = KEEPSTUDY_CONFIG.SUPABASE_ANON_KEY;
@@ -3065,7 +3124,7 @@ async function loadSettings() {
   const row = await db.q(db.from('app_settings').select('*').eq('id', 1).maybeSingle());
   S.settings = { ...DEFAULT_SETTINGS, ...(row || {}) };
   if (!S.settings.admin_whatsapp) S.settings.admin_whatsapp = DEFAULT_SETTINGS.admin_whatsapp;
-  ['comp_very_high', 'comp_high', 'comp_medium', 'mastery_good', 'mastery_weak', 'price_tryout', 'price_6m', 'price_lifetime', 'price_tryout_normal', 'price_6m_normal', 'price_lifetime_normal', 'coin_price_tryout', 'coin_reward_done', 'coin_min_answered_pct', 'coin_skd_mid_score', 'coin_skd_mid', 'coin_skd_high_score', 'coin_skd_high', 'referral_discount', 'referral_reward'].forEach((k) => (S.settings[k] = Number(S.settings[k])));
+  ['comp_very_high', 'comp_high', 'comp_medium', 'mastery_good', 'mastery_weak', 'price_tryout', 'price_6m', 'price_lifetime', 'price_tryout_normal', 'price_6m_normal', 'price_lifetime_normal', 'coin_price_tryout', 'coin_reward_done', 'coin_min_answered_pct', 'coin_skd_mid_score', 'coin_skd_mid', 'coin_skd_high_score', 'coin_skd_high', 'referral_discount', 'referral_reward', 'referral_min_score'].forEach((k) => (S.settings[k] = Number(S.settings[k])));
 }
 async function loadProfile() {
   if (!S.user) { S.profile = null; return; }
@@ -5613,7 +5672,7 @@ function coinRules() {
   const skd = isAdmin() || myProgram() === 'CPNS';
   if (skd && st.coin_skd_mid > 0) r.push(['trend', `+${st.coin_skd_mid}`, `Skor SKD di atas ${fmt.num(st.coin_skd_mid_score)}`, 'Bonus tambahan untuk Try Out SKD CPNS.']);
   if (skd && st.coin_skd_high > 0) r.push(['trophy', `+${st.coin_skd_high}`, `Skor SKD di atas ${fmt.num(st.coin_skd_high_score)}`, 'Menggantikan bonus di atas, sekali per Try Out.']);
-  if (st.referral_reward > 0) r.push(['gift', `+${st.referral_reward}`, 'Ajak teman', 'Setelah pembelian pertama temanmu dikonfirmasi admin.']);
+  if (st.referral_reward > 0) r.push(['gift', `+${st.referral_reward}`, 'Ajak teman', `Setelah temanmu menyelesaikan 1 Try Out lengkap (semua soal terjawab) dengan nilai di atas ${fmt.num(st.referral_min_score)}.`]);
   return r;
 }
 
@@ -5649,10 +5708,10 @@ Views.coins = {
           <p class="small" style="opacity:.9">Koin adalah hadiah belajar untuk membuka Try Out premium. Koin tidak dapat dibeli, diuangkan, atau dipindahkan ke akun lain.</p>
           ${sum.referral_discount > 0 ? `<div class="coin-perk">${icon('tag')}<span>Kamu punya potongan <b>${rupiah(sum.referral_discount)}</b> dari kode referral untuk pembelian pertama.</span></div>` : ''}
           <div class="coin-hero-foot">${shop.length ? `<span>${shop.length} Try Out premium bisa ditukar mulai ${coinAmt(Math.min(...shop.map(coinPriceOf)))}</span>` : '<span>Semua Try Out premium sudah terbuka untukmu</span>'}<a class="btn btn-sm coin-hero-btn" href="#/tryout">${icon('clipboard')}Lihat Try Out</a></div></div>
-        <div class="card ref-card"><div class="card-head"><div><h3>Ajak teman, dapat koin</h3><p>Temanmu hemat ${rupiah(S.settings.referral_discount)} di pembelian pertama, kamu dapat ${coinAmt(S.settings.referral_reward)}.</p></div></div>
+        <div class="card ref-card"><div class="card-head"><div><h3>Ajak teman, dapat koin</h3><p>Temanmu hemat ${rupiah(S.settings.referral_discount)} di pembelian pertama. Kamu dapat ${coinAmt(S.settings.referral_reward)} setelah ia menyelesaikan 1 Try Out lengkap dengan nilai di atas ${fmt.num(S.settings.referral_min_score)}.</p></div></div>
           <div class="ref-code"><div><span class="tiny muted">Kode referral kamu</span><b id="refCode">${esc(code)}</b></div><button class="btn btn-soft btn-sm" id="copyCode">${icon('copy')}Salin kode</button></div>
           <div class="row mt-sm" style="gap:8px"><a class="btn btn-wa" id="shareWa" target="_blank" rel="noopener" href="${esc('https://wa.me/?text=' + encodeURIComponent(inviteText(code)))}">${icon('wa')}Bagikan ke WhatsApp</a><button class="btn btn-outline" id="copyLink">${icon('copy')}Salin tautan undangan</button></div>
-          <div class="ref-stats"><div><b>${fmt.num(sum.invited)}</b><span>teman mendaftar</span></div><div><b>${fmt.num(sum.rewarded)}</b><span>sudah membeli</span></div><div><b>${coinAmt(sum.rewarded * S.settings.referral_reward)}</b><span>dari referral</span></div></div></div>
+          <div class="ref-stats"><div><b>${fmt.num(sum.invited)}</b><span>teman mendaftar</span></div><div><b>${fmt.num(sum.rewarded)}</b><span>lolos syarat</span></div><div><b>${coinAmt(sum.rewarded * S.settings.referral_reward)}</b><span>dari referral</span></div></div></div>
       </div>
       <div class="grid split-coin mb">
         <div class="card"><div class="card-head"><div><h3>Cara mendapat koin</h3><p>Koin masuk otomatis ke saldomu</p></div></div>
@@ -5693,7 +5752,7 @@ Views.adminCoins = {
         <div class="card stat"><div class="ico amber">${icon('coin')}</div><div class="val">${fmt.num(sum(Object.values(balances)))}</div><div class="lbl">Koin beredar</div><div class="delta">di saldo ${Object.values(balances).filter((v) => v > 0).length} siswa</div></div>
         <div class="card stat"><div class="ico">${icon('gift')}</div><div class="val">${fmt.num(given)}</div><div class="lbl">Koin dibagikan</div><div class="delta">sejak awal</div></div>
         <div class="card stat"><div class="ico blue">${icon('unlock')}</div><div class="val">${fmt.num(Math.abs(sum(spent.map((l) => l.delta))))}</div><div class="lbl">Koin ditukar</div><div class="delta">${spent.length} Try Out dibuka</div></div>
-        <div class="card stat"><div class="ico violet">${icon('users')}</div><div class="val">${fmt.num(invited.length)}</div><div class="lbl">Siswa dari referral</div><div class="delta">${refPaid.length} sudah membeli · potongan ${rupiah(approvedRefDisc)}</div></div></div>
+        <div class="card stat"><div class="ico violet">${icon('users')}</div><div class="val">${fmt.num(invited.length)}</div><div class="lbl">Siswa dari referral</div><div class="delta">${refPaid.length} lolos syarat koin · potongan ${rupiah(approvedRefDisc)}</div></div></div>
       ${!coinsOn() ? `<div class="notice warn mb">${icon('alert')}<div>Program koin sedang <b>nonaktif</b>: siswa tidak mendapat koin baru dan tidak bisa menukar koin. Potongan referral dan kupon tetap berlaku.</div></div>` : ''}
       <div class="grid split-coin mb">
         <div class="card"><div class="card-head"><div><h3>Aturan koin & referral</h3><p>Koin tidak bernilai rupiah: harga TO dalam koin diatur terpisah</p></div></div>
@@ -5705,7 +5764,8 @@ Views.adminCoins = {
             <div class="grid-2">${F.text('coin_skd_mid_score', 'Skor di atas', st.coin_skd_mid_score, { type: 'number', attrs: 'min="0" max="550"' })}${F.text('coin_skd_mid', 'Bonus (koin)', st.coin_skd_mid, { type: 'number', attrs: 'min="0"' })}</div>
             <div class="grid-2">${F.text('coin_skd_high_score', 'Skor di atas', st.coin_skd_high_score, { type: 'number', attrs: 'min="0" max="550"' })}${F.text('coin_skd_high', 'Bonus (koin)', st.coin_skd_high, { type: 'number', attrs: 'min="0"' })}</div>
             <div class="label mt">Referral</div>
-            <div class="grid-2">${F.text('referral_discount', 'Potongan teman di pembelian pertama (Rp)', st.referral_discount, { type: 'number', attrs: 'min="0" step="500"' })}${F.text('referral_reward', 'Koin untuk yang mengajak', st.referral_reward, { type: 'number', attrs: 'min="0"', hint: 'Cair saat pembelian pertama teman disetujui' })}</div>
+            <div class="grid-2">${F.text('referral_discount', 'Potongan teman di pembelian pertama (Rp)', st.referral_discount, { type: 'number', attrs: 'min="0" step="500"' })}${F.text('referral_reward', 'Koin untuk yang mengajak', st.referral_reward, { type: 'number', attrs: 'min="0"', hint: 'Sekali per teman yang diajak' })}</div>
+            ${F.text('referral_min_score', 'Nilai TO teman harus di atas', st.referral_min_score, { type: 'number', attrs: 'min="0" max="1000"', hint: 'Koin cair saat teman menyelesaikan 1 TO lengkap (semua soal terjawab) dengan nilai di atas angka ini. SKD maks. 550, UTBK skala 1000.' })}
             <button class="btn btn-primary" type="submit">${icon('check')}Simpan aturan</button></form></div>
         <div class="stack" style="gap:16px">
           <div class="card"><div class="card-head"><div><h3>Kode kupon</h3><p>Potongan harga dari admin, sekali pakai per siswa</p></div><button class="btn btn-primary btn-sm" id="newCp">${icon('plus')}Buat kupon</button></div>
@@ -5715,7 +5775,7 @@ Views.adminCoins = {
                 <td><div class="actions"><button class="btn btn-ghost btn-sm" data-cptoggle="${esc(c.code)}">${c.is_active ? 'Nonaktifkan' : 'Aktifkan'}</button>${u ? '' : `<button class="btn btn-ghost btn-icon btn-sm" data-cpdel="${esc(c.code)}" title="Hapus" style="color:var(--danger)">${icon('trash')}</button>`}</div></td></tr>`; }).join('')}</tbody></table></div>`
               : emptyState('tag', 'Belum ada kupon', 'Buat kode kupon untuk media partner atau kampanye promo.')}</div>
           <div class="card"><div class="card-head"><div><h3>Pengajak teratas</h3><p>Siswa dengan teman terbanyak</p></div></div>
-            ${topRef.length ? `<div class="stack">${topRef.map(([id, n]) => { const p = pMap[id] || { full_name: '(akun dihapus)' }; return `<div class="list-item">${personCell(p, `${n} teman · ${refPaid.filter((l) => l.user_id === id).length} membeli`)}<span class="coin-plus">${coinAmt(balances[id] || 0)}</span></div>`; }).join('')}</div>`
+            ${topRef.length ? `<div class="stack">${topRef.map(([id, n]) => { const p = pMap[id] || { full_name: '(akun dihapus)' }; return `<div class="list-item">${personCell(p, `${n} teman · ${refPaid.filter((l) => l.user_id === id).length} lolos syarat`)}<span class="coin-plus">${coinAmt(balances[id] || 0)}</span></div>`; }).join('')}</div>`
               : emptyState('users', 'Belum ada referral', 'Siswa yang mendaftar dengan kode teman akan tercatat di sini.')}</div>
         </div></div>
       <div class="card"><div class="card-head"><div><h3>Riwayat koin</h3><p>200 transaksi terbaru semua siswa</p></div><button class="btn btn-outline btn-sm" id="adjBtn">${icon('coin')}Atur koin siswa</button></div>
@@ -5727,9 +5787,9 @@ Views.adminCoins = {
       e.preventDefault(); const b = e.target.querySelector('[type=submit]');
       const d = validate(e.target, { coin_price_tryout: V.int('Harga koin', 1, 100000), coin_reward_done: V.int('Koin', 0, 1000), coin_min_answered_pct: V.int('Persentase', 0, 100),
         coin_skd_mid_score: V.int('Skor', 0, 550), coin_skd_mid: V.int('Bonus', 0, 1000), coin_skd_high_score: (v, a) => V.int('Skor', 0, 550)(v) || (+v <= +a.coin_skd_mid_score ? 'Harus lebih besar dari skor bonus pertama' : ''), coin_skd_high: V.int('Bonus', 0, 1000),
-        referral_discount: V.int('Potongan', 0, 1e7), referral_reward: V.int('Koin', 0, 1000) });
+        referral_discount: V.int('Potongan', 0, 1e7), referral_reward: V.int('Koin', 0, 1000), referral_min_score: V.int('Nilai', 0, 1000) });
       if (!d) return;
-      const row = { coins_enabled: !!d.coins_enabled }; ['coin_price_tryout', 'coin_reward_done', 'coin_min_answered_pct', 'coin_skd_mid_score', 'coin_skd_mid', 'coin_skd_high_score', 'coin_skd_high', 'referral_discount', 'referral_reward'].forEach((k) => (row[k] = +d[k]));
+      const row = { coins_enabled: !!d.coins_enabled }; ['coin_price_tryout', 'coin_reward_done', 'coin_min_answered_pct', 'coin_skd_mid_score', 'coin_skd_mid', 'coin_skd_high_score', 'coin_skd_high', 'referral_discount', 'referral_reward', 'referral_min_score'].forEach((k) => (row[k] = +d[k]));
       setBusy(b, true);
       try { await db.q(db.from('app_settings').update(row).eq('id', 1)); Object.assign(S.settings, row); toast('success', 'Aturan koin disimpan'); refreshView(); }
       catch (err) { toast('error', 'Gagal', errMsg(err)); setBusy(b, false); }
